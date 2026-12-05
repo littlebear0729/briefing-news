@@ -1469,8 +1469,23 @@
       },
       "date": "2026-12-04",
       "edition": "PM"
+    },
+    "2026-12-05-AM": {
+      "chats": {
+        "400521524": {
+          "bytes": 39330,
+          "file_id": "BQACAgUAAxkDAANvaxPE4sFR9H7GcjEn5pv7TVV50dIAAv4jAAL7CaFU9uWEgfRa-dM9BA",
+          "file_name": "The-Global-Brief-2026-12-05-AM.html",
+          "file_unique_id": "AgAD_iMAAvsJoVQ",
+          "message_id": 111,
+          "sent_at": "2026-12-05T08:01:38+00:00",
+          "sha256": "2c9303f4498522bd4617d4ad06ae2cdb235ee9acc83d22e666fa2c48917aac49"
+        }
+      },
+      "date": "2026-12-05",
+      "edition": "AM"
     }
   },
-  "updated_at": "2026-12-04T21:30:37+00:00",
+  "updated_at": "2026-12-05T08:01:38+00:00",
   "version": 1
 }
