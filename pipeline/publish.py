@@ -48,8 +48,11 @@ from .preflight import PreflightError, assert_deliverable
 
 __all__ = [
     "PublishError",
+    "AUDIO_MIME",
     "already_sent",
+    "audio_caption_from_edition",
     "build_caption",
+    "caption_from_edition",
     "load_state",
     "notify_admin",
     "preflight",
@@ -62,6 +65,7 @@ __all__ = [
 ]
 
 STATE_VERSION = 1
+AUDIO_MIME = "audio/wav"
 DEFAULT_TIMEOUT = 120.0
 DOCUMENT_MIME = "text/html"
 
@@ -273,6 +277,7 @@ def send_document(
     filename: str,
     caption: str | None = None,
     parse_mode: str | None = "HTML",
+    mime: str = DOCUMENT_MIME,
     retries: int = 3,
     timeout: float = DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
@@ -293,7 +298,7 @@ def send_document(
             # Opened inside the loop on purpose: a handle already consumed by a failed
             # upload would send a truncated (or empty) document on the next attempt.
             with document.open("rb") as handle:
-                files = {"document": (filename, handle, DOCUMENT_MIME)}
+                files = {"document": (filename, handle, mime)}
                 response = _call(token, api_base, "sendDocument", data=payload, files=files, timeout=timeout)
             message_id = ((response.get("result") or {}).get("message_id"))
             print(f"sent {filename} to chat {chat_id} (message_id={message_id}, {document.stat().st_size:,} bytes)")
@@ -331,6 +336,7 @@ def build_caption(
     sources_cited: int | None = None,
     sheets: float = 2.0,
     extra: str | None = None,
+    summary: str | None = None,
     max_chars: int = 1024,
     parse_mode: str | None = "HTML",
 ) -> str:
@@ -354,8 +360,11 @@ def build_caption(
         stats.append(f"{stories} stories")
     if sources_cited:
         stats.append(f"{sources_cited} sources cited")
-    stats.append(f"about {sheets:g} pages of newsprint, responsive HTML")
-    lines.append(" · ".join(stats))
+    if summary:
+        lines.append(esc(summary))
+    else:
+        stats.append(f"about {sheets:g} pages of newsprint, responsive HTML")
+        lines.append(" · ".join(stats))
     if extra:
         lines.append(esc(extra))
     caption = "\n".join(line for line in lines if line)
@@ -405,6 +414,45 @@ def caption_from_edition(
     )
 
 
+def audio_caption_from_edition(
+    edition_path: str | Path,
+    *,
+    config: Mapping[str, Any],
+    run_date: dt.date | str | None = None,
+    edition: str | None = None,
+    minutes: float = 5.0,
+    max_chars: int = 1024,
+    parse_mode: str | None = "HTML",
+) -> str:
+    """Caption for the spoken edition; the print-specific "pages" line is replaced."""
+    payload = json.loads(Path(edition_path).read_text(encoding="utf-8"))
+    # Rebuild from the same metadata, but with an audio-specific summary line.
+    from . import content as content_helpers  # noqa: PLC0415
+    from .render import build_meta  # noqa: PLC0415
+
+    resolved_edition = normalize_edition(edition or payload.get("edition") or "AM")
+    resolved_date = normalize_date(run_date if run_date is not None else payload.get("run_date"))
+    meta = build_meta(
+        resolved_date,
+        resolved_edition,
+        config,
+        content_helpers.edition_sources(payload),
+        content=content_helpers.edition_content(payload),
+        note=payload.get("note"),
+        generated_at=payload.get("generated_at"),
+    )
+    lead = content_helpers.edition_content(payload).get("lead") or {}
+    return build_caption(
+        edition_label=meta["edition_label"],
+        date_long=meta["date_long"],
+        issue_number=meta["edition_number"],
+        lead_headline=str(lead.get("headline") or "") or None,
+        summary=f"audio edition · about {minutes:g} minutes · {meta['stats']['stories']} stories",
+        max_chars=max_chars,
+        parse_mode=parse_mode,
+    )
+
+
 # ---------------------------------------------------------------------------
 # publish()
 # ---------------------------------------------------------------------------
@@ -421,6 +469,7 @@ def publish(
     edition: str = "AM",
     state_file: str | Path | None = None,
     filename: str | None = None,
+    mime: str | None = None,
     parse_mode: str | None = "HTML",
     force: bool = False,
     dry_run: bool = False,
@@ -428,6 +477,7 @@ def publish(
     retries: int = 3,
     max_caption_chars: int = 1024,
     config: Mapping[str, Any] | None = None,
+    key_suffix: str = "",
 ) -> dict[str, Any]:
     """Send the edition document to every chat that has not received it yet.
 
@@ -453,11 +503,15 @@ def publish(
 
     date = normalize_date(run_date)
     resolved_edition = normalize_edition(edition)
-    key = state_key(date, resolved_edition)
-    template = str(
-        (config.get("telegram") or {}).get("filename_template")
-        or "The-Global-Brief-{date}-{edition}.html"
+    key = state_key(date, resolved_edition) + key_suffix
+    telegram_cfg = config.get("telegram") or {}
+    template_key = "audio_filename_template" if key_suffix else "filename_template"
+    fallback = (
+        "The-Global-Brief-{date}-{edition}-audio.wav"
+        if key_suffix
+        else "The-Global-Brief-{date}-{edition}.html"
     )
+    template = str(telegram_cfg.get(template_key) or fallback)
     document_name = filename or template.format(date=date.isoformat(), edition=resolved_edition)
     if caption and len(caption) > max_caption_chars:
         caption = caption[: max(0, max_caption_chars - 1)].rstrip() + "…"
@@ -505,6 +559,7 @@ def publish(
                 filename=document_name,
                 caption=caption,
                 parse_mode=parse_mode,
+                mime=mime or DOCUMENT_MIME,
                 retries=retries,
             )
         except PublishError as exc:
@@ -534,14 +589,38 @@ def publish(
     return report
 
 
+
+def assert_audio_file(path: str | Path) -> float:
+    """Validate the outgoing WAV header; return its duration in seconds.
+
+    Deliberately minimal: the audio stage already owns synthesis, and Telegram
+    will reject a corrupt upload. This catches a truncated artefact before the
+    bot token is ever used.
+    """
+    import wave  # noqa: PLC0415
+
+    audio_file = Path(path)
+    try:
+        with wave.open(str(audio_file), "rb") as reader:
+            frames = reader.getnframes()
+            rate = reader.getframerate()
+    except (wave.Error, OSError) as exc:
+        raise PublishError(f"{audio_file} is not a readable WAV: {exc}") from exc
+    if frames <= 0 or rate <= 0:
+        raise PublishError(f"{audio_file} contains no audio")
+    return frames / rate
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Send the edition HTML through the Telegram bot")
-    parser.add_argument("--html", required=True, help="HTML document to send")
+    parser = argparse.ArgumentParser(description="Send the edition through the Telegram bot")
+    parser.add_argument("--html", default=None, help="HTML document to send")
+    parser.add_argument("--audio", default=None, help="audio briefing (WAV) to send instead of --html")
+    parser.add_argument("--audio-minutes", type=float, default=5.0, help="length for the audio caption")
     parser.add_argument("--date", default=None, help="run date, YYYY-MM-DD (default: today UTC)")
     parser.add_argument("--edition", default="am", choices=["am", "pm", "AM", "PM"])
     parser.add_argument("--chat-id", action="append", default=None, help="recipient (repeatable; default from env/config)")
@@ -550,11 +629,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--edition-json", default=None, help="edition JSON: caption + document checks")
     parser.add_argument("--filename", default=None, help="document name shown in Telegram")
     parser.add_argument("--state", default=None, help="ledger path (default: state/sent.json)")
+    parser.add_argument(
+        "--state-key-suffix",
+        default="",
+        help="suffix for the idempotency key (audio uses its own ledger entry)",
+    )
     parser.add_argument("--force", action="store_true", help="send even if the ledger says it was delivered")
     parser.add_argument("--skip-checks", action="store_true", help="do not run the pre-delivery checks")
     parser.add_argument("--dry-run", action="store_true", help="report what would be sent, send nothing")
     parser.add_argument("--config", default=None)
     args = parser.parse_args(argv)
+    if bool(args.html) == bool(args.audio):
+        parser.error("send exactly one artefact: --html or --audio")
+    is_audio = bool(args.audio)
+    document = args.audio or args.html
+    key_suffix = args.state_key_suffix or ("-audio" if is_audio else "")
+    mime = AUDIO_MIME if is_audio else DOCUMENT_MIME
 
     try:
         config = load_config(args.config)
@@ -564,16 +654,25 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.dry_run and not args.skip_checks:
             if not args.edition_json:
-                parser.error("--skip-checks is only valid together with a real --edition-json check")
-            html_text = Path(args.html).read_text(encoding="utf-8")
-            assert_deliverable(
-                html_text,
-                payload=json.loads(Path(args.edition_json).read_text(encoding="utf-8")),
-                config=config,
-            )
+                parser.error("document checks require --edition-json (or pass --skip-checks)")
+            payload = json.loads(Path(args.edition_json).read_text(encoding="utf-8"))
+            if is_audio:
+                assert_audio_file(document)
+            else:
+                assert_deliverable(Path(document).read_text(encoding="utf-8"), payload=payload, config=config)
 
         caption = None
-        if args.edition_json:
+        if args.edition_json and is_audio:
+            caption = audio_caption_from_edition(
+                args.edition_json,
+                config=config,
+                run_date=run_date,
+                edition=args.edition,
+                minutes=args.audio_minutes,
+                max_chars=settings["caption_max_chars"],
+                parse_mode=settings["caption_parse_mode"] or None,
+            )
+        elif args.edition_json:
             caption = caption_from_edition(
                 args.edition_json,
                 config=config,
@@ -588,7 +687,7 @@ def main(argv: list[str] | None = None) -> int:
             caption = args.caption
 
         publish(
-            args.html,
+            document,
             recipients,
             token=settings["token"],
             caption=caption,
@@ -597,6 +696,8 @@ def main(argv: list[str] | None = None) -> int:
             edition=args.edition,
             state_file=args.state,
             filename=args.filename,
+            mime=mime,
+            key_suffix=key_suffix,
             parse_mode=settings["caption_parse_mode"] or None,
             force=args.force,
             dry_run=args.dry_run,

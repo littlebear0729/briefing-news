@@ -12,8 +12,9 @@
 #   publish : the bot token, only after the delivered document passed its checks
 #   report  : failure alerting, needs no key of its own beyond the admin chat
 #
-# The artefact is one self-contained HTML file, so there is no browser to install and
-# no PDF toolchain to keep working.
+# Each run produces two artefacts: the self-contained HTML newspaper and a
+# five-minute WAV briefing narrated by MiMo-V2.5-TTS from a flash-model script.
+# No browser and no PDF toolchain is needed in the runner.
 #
 # Every action is pinned to a commit SHA; the version comment is for humans, the SHA is
 # what actually runs. Renovate/Dependabot can bump both together.
@@ -56,6 +57,8 @@ jobs:
     outputs:
       edition: ${{ steps.resolve.outputs.edition }}
       date: ${{ steps.resolve.outputs.date }}
+      audio: ${{ steps.build.outputs.audio }}
+      audio_minutes: ${{ steps.build.outputs.audio_minutes }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -99,15 +102,39 @@ jobs:
           echo "Building $edition for $date"
 
       - name: Fetch, edit, render and check
+        id: build
         env:
           EDITION: ${{ steps.resolve.outputs.edition }}
           RUN_DATE: ${{ steps.resolve.outputs.date }}
+          # The Action runs on mimo-flash; repository variables may override the
+          # endpoint/model, but the fallbacks are the MiMo ids from config.yaml.
           BRIEF_LLM_API_KEY: ${{ secrets.BRIEF_LLM_API_KEY }}
-          BRIEF_LLM_BASE_URL: ${{ vars.BRIEF_LLM_BASE_URL }}
-          BRIEF_LLM_MODEL: ${{ vars.BRIEF_LLM_MODEL }}
+          BRIEF_LLM_BASE_URL: ${{ vars.BRIEF_LLM_BASE_URL || 'https://api.xiaomimimo.com/v1' }}
+          BRIEF_LLM_MODEL: ${{ vars.BRIEF_LLM_MODEL || 'mimo-v2.6-flash' }}
           BRIEF_LLM_RETRIES: ${{ vars.BRIEF_LLM_RETRIES }}
-          BRIEF_LLM_TEMPERATURE: "0.1"   # editorial calls are not creative writing
-        run: python -m pipeline.run --edition "$EDITION" --date "$RUN_DATE"
+          BRIEF_LLM_TEMPERATURE: "0.1"       # editorial calls are not creative writing
+          BRIEF_LLM_THINKING: ${{ vars.BRIEF_LLM_THINKING || 'disabled' }}
+          BRIEF_AUDIO_ENABLED: "true"
+          BRIEF_TTS_API_KEY: ${{ secrets.MIMO_API_KEY || secrets.BRIEF_LLM_API_KEY }}
+          BRIEF_TTS_BASE_URL: ${{ vars.BRIEF_TTS_BASE_URL || 'https://api.xiaomimimo.com/v1' }}
+          BRIEF_TTS_MODEL: ${{ vars.BRIEF_TTS_MODEL || 'mimo-v2.5-tts' }}
+          BRIEF_TTS_VOICE: ${{ vars.BRIEF_TTS_VOICE || 'Mia' }}
+        run: |
+          set -euo pipefail
+          python -m pipeline.run --edition "$EDITION" --date "$RUN_DATE"
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import wave
+          from pathlib import Path
+
+          wavs = sorted(Path("dist").glob("global-brief-*-audio.wav"))
+          if not wavs:
+              print("audio=false")
+          else:
+              with wave.open(str(wavs[0]), "rb") as reader:
+                  minutes = reader.getnframes() / reader.getframerate() / 60
+              print("audio=true")
+              print(f"audio_minutes={minutes:.1f}")
+          PY
 
       # Audit evidence travels with the run: the candidate pool, the edition JSON the
       # model produced, the delivered document and the manifest.
@@ -118,9 +145,11 @@ jobs:
           name: brief-${{ steps.resolve.outputs.date }}-${{ steps.resolve.outputs.edition }}
           path: |
             dist/*.html
+            dist/*-audio.wav
             dist/manifest-*.json
             build/articles-*.json
             build/edition-*.json
+            build/audio-script-*.txt
           if-no-files-found: warn
           retention-days: 30
 
@@ -165,6 +194,28 @@ jobs:
           echo "::add-mask::$TELEGRAM_BOT_TOKEN"
           python -m pipeline.publish \
             --html "dist/global-brief-${RUN_DATE}-${EDITION}.html" \
+            --edition-json "build/edition-${RUN_DATE}-${EDITION}.json" \
+            --date "$RUN_DATE" \
+            --edition "$EDITION" \
+            --state state/sent.json
+
+      # The spoken edition has its own ledger entry, so a re-run never sends the
+      # newspaper twice and a failed TTS step cannot hold back the HTML delivery.
+      - name: Send the audio briefing through Telegram
+        if: ${{ needs.build.outputs.audio == 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish) }}
+        env:
+          EDITION: ${{ needs.build.outputs.edition }}
+          RUN_DATE: ${{ needs.build.outputs.date }}
+          AUDIO_MINUTES: ${{ needs.build.outputs.audio_minutes }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.TELEGRAM_ADMIN_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$TELEGRAM_BOT_TOKEN"
+          python -m pipeline.publish \
+            --audio "dist/global-brief-${RUN_DATE}-${EDITION}-audio.wav" \
+            --audio-minutes "$AUDIO_MINUTES" \
             --edition-json "build/edition-${RUN_DATE}-${EDITION}.json" \
             --date "$RUN_DATE" \
             --edition "$EDITION" \

@@ -50,17 +50,52 @@ budgets:
 # ---------------------------------------------------------------------------
 # Model endpoint. Every value can be overridden by environment variables
 # (BRIEF_LLM_BASE_URL / BRIEF_LLM_MODEL / BRIEF_LLM_RETRIES /
-#  BRIEF_LLM_TEMPERATURE). An EMPTY env value falls back to the default here.
-# Exactly ONE LLM call per edition feeds both the print and the mobile artefact.
+#  BRIEF_LLM_TEMPERATURE / BRIEF_LLM_THINKING). An EMPTY env value falls back to
+# the default here, except BRIEF_LLM_THINKING: set it to the empty string to
+# omit the parameter entirely when pointing at a non-MiMo endpoint.
+#
+# The GitHub Action uses MiMo's flash model. The old mimo-v2.5 id was retired
+# on 2026-10-21 and now routes to mimo-v2.6-flash, so pin the current id. MiMo
+# accepts response_format.type=text only (not json_object), so the editor
+# prompt asks for JSON and the code extracts it from plain text. mimo-v2.6
+# defaults to thinking mode, which ignores `temperature`; disable it so the
+# 0.1 editorial temperature actually applies.
 # ---------------------------------------------------------------------------
 model:
-  base_url: "https://api.deepseek.com/v1"
-  name: "deepseek/deepseek-v4-flash"
+  base_url: "https://api.xiaomimimo.com/v1"
+  name: "mimo-v2.6-flash"        # mimo-flash: the current flash model id
   retries: 3
-  temperature: 0.1          # CI stays at 0-0.2; editorial calls are not creative writing
+  temperature: 0.1               # editorial calls are not creative writing
   timeout_seconds: 120
-  json_mode: true           # ask for a JSON object response
+  json_mode: false               # MiMo supports text responses only
+  thinking: "disabled"           # thinking mode would force temperature=1.0
   max_summary_chars_in_prompt: 600
+
+# ---------------------------------------------------------------------------
+# Audio edition. A second, plain-text call to the flash model writes a
+# ~five-minute radio script from the vetted edition JSON; mimo-v2.5-tts then
+# synthesises it in sentence-bounded chunks, stitched into one WAV by
+# pipeline/audio.py (no ffmpeg in the runner). The key falls back to
+# BRIEF_LLM_API_KEY / MIMO_API_KEY, so one MiMo key drives text and speech.
+# ---------------------------------------------------------------------------
+audio:
+  enabled: true                  # BRIEF_AUDIO_ENABLED=false disables the stage
+  base_url: "https://api.xiaomimimo.com/v1"   # BRIEF_TTS_BASE_URL
+  model: "mimo-v2.5-tts"                      # BRIEF_TTS_MODEL
+  voice: "Mia"                                # BRIEF_TTS_VOICE (English voice)
+  style: >-
+    Calm, authoritative news anchor in English. Measured pace, clear
+    pronunciation, neutral and factual; no drama, no singing.
+  format: "wav"                  # wav chunks are merged with the stdlib wave module
+  timeout_seconds: 180
+  retries: 3
+  chunk_chars: 700               # text per TTS request, sentence boundaries first
+  target_words: 650              # ~5 minutes at 130 words/minute
+  min_words: 500
+  max_words: 760
+  words_per_minute: 130
+  script_filename_template: "audio-script-{date}-{edition}.txt"
+  filename_template: "global-brief-{date}-{edition}-audio.wav"
 
 # ---------------------------------------------------------------------------
 # Candidate pool. Only whitelisted domains survive fetch.py (sources.py is the
@@ -186,6 +221,7 @@ telegram:
   caption_max_chars: 1024
   caption_parse_mode: "HTML"
   filename_template: "The-Global-Brief-{date}-{edition}.html"
+  audio_filename_template: "The-Global-Brief-{date}-{edition}-audio.wav"
   send_delay_seconds: 0.6              # serial + sleeping between documents
   max_retries: 3
   chat_ids: []                         # usually supplied by env TELEGRAM_CHAT_ID

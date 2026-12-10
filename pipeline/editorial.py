@@ -580,6 +580,10 @@ def _post_chat(settings: Mapping[str, Any], messages: list[dict[str, str]]) -> t
             "no LLM endpoint configured: set BRIEF_LLM_BASE_URL or config.model.base_url"
         )
     api_key = str(settings["api_key"])
+    # MiMo accepts response_format.type=text only (never json_object), and v2.6
+    # ignores `temperature` while thinking mode is on. Keep both mitigations at
+    # this single seam so every text call from the pipeline stays compatible.
+    is_mimo = "mimo" in base_url.lower()
     # Retry policy stays owned by _request_json (config.model.retries); the SDK's
     # own retries must be off or every attempt would silently multiply.
     client = OpenAI(
@@ -594,7 +598,13 @@ def _post_chat(settings: Mapping[str, Any], messages: list[dict[str, str]]) -> t
         "temperature": settings["temperature"],
         "stream": False,
     }
-    if settings.get("json_mode"):
+    if is_mimo:
+        thinking = str(settings.get("thinking") or "").strip()
+        if thinking:
+            # The OpenAI SDK has no `thinking` parameter; extra_body forwards it
+            # as a top-level field in the request JSON (MiMo's contract).
+            kwargs["extra_body"] = {"thinking": {"type": thinking}}
+    elif settings.get("json_mode"):
         kwargs["response_format"] = {"type": "json_object"}
 
     try:

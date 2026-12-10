@@ -35,6 +35,7 @@ __all__ = [
     "normalize_date",
     "normalize_edition",
     "paths",
+    "resolve_audio_settings",
     "resolve_model_settings",
     "section_ids",
     "section_title",
@@ -119,15 +120,77 @@ def resolve_model_settings(config: Mapping[str, Any]) -> dict[str, Any]:
             f"BRIEF_LLM_TEMPERATURE must be a number, got {temperature_raw!r}"
         ) from exc
 
+    # Unlike the other overrides, BRIEF_LLM_THINKING="" means "send no thinking
+    # parameter at all" (useful when BRIEF_LLM_MODEL points at another vendor).
+    raw_thinking = os.environ.get("BRIEF_LLM_THINKING")
+    thinking = (
+        str(model_cfg.get("thinking", "")).strip()
+        if raw_thinking is None
+        else raw_thinking.strip()
+    )
+    if thinking and thinking not in {"enabled", "disabled"}:
+        raise ConfigError(f"BRIEF_LLM_THINKING must be enabled, disabled or empty, got {thinking!r}")
+
     return {
         "base_url": str(env_or(model_cfg.get("base_url", ""), "BRIEF_LLM_BASE_URL")),
         "model": str(env_or(model_cfg.get("name", ""), "BRIEF_LLM_MODEL")),
         "api_key": env_or("", "BRIEF_LLM_API_KEY"),
         "retries": retries,
         "temperature": temperature,
+        "thinking": thinking,
         "timeout_seconds": float(model_cfg.get("timeout_seconds", 120)),
         "json_mode": bool(model_cfg.get("json_mode", True)),
         "max_summary_chars_in_prompt": int(model_cfg.get("max_summary_chars_in_prompt", 600)),
+    }
+
+
+def resolve_audio_settings(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge ``config['audio']`` (TTS + narration) with the ``BRIEF_TTS_*`` overrides."""
+    cfg = dict(config.get("audio") or {})
+
+    raw_enabled = os.environ.get("BRIEF_AUDIO_ENABLED")
+    enabled = (
+        bool(cfg.get("enabled", True))
+        if raw_enabled is None
+        else raw_enabled.strip().lower() in {"1", "true", "yes", "on"}
+    )
+
+    try:
+        retries = max(1, int(env_or(cfg.get("retries", 3), "BRIEF_TTS_RETRIES")))
+        chunk_chars = int(env_or(cfg.get("chunk_chars", 700), "BRIEF_TTS_CHUNK_CHARS"))
+        target_words = int(env_or(cfg.get("target_words", 650), "BRIEF_AUDIO_TARGET_WORDS"))
+        min_words = int(env_or(cfg.get("min_words", 500), "BRIEF_AUDIO_MIN_WORDS"))
+        max_words = int(env_or(cfg.get("max_words", 760), "BRIEF_AUDIO_MAX_WORDS"))
+        words_per_minute = float(env_or(cfg.get("words_per_minute", 130), "BRIEF_AUDIO_WPM"))
+        timeout = float(env_or(cfg.get("timeout_seconds", 180), "BRIEF_TTS_TIMEOUT"))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"invalid audio setting: {exc}") from exc
+
+    if chunk_chars < 200:
+        raise ConfigError(f"audio.chunk_chars must be at least 200, got {chunk_chars}")
+    if not (0 < min_words <= target_words <= max_words):
+        raise ConfigError("audio word budget must satisfy 0 < min <= target <= max")
+    if words_per_minute <= 0:
+        raise ConfigError("audio.words_per_minute must be positive")
+
+    return {
+        "enabled": enabled,
+        # One MiMo key normally drives both text and speech; an explicit TTS key wins.
+        "api_key": str(env_or("", "BRIEF_TTS_API_KEY", "MIMO_API_KEY", "BRIEF_LLM_API_KEY")),
+        "base_url": str(env_or(cfg.get("base_url", ""), "BRIEF_TTS_BASE_URL")),
+        "model": str(env_or(cfg.get("model", ""), "BRIEF_TTS_MODEL")),
+        "voice": str(env_or(cfg.get("voice", ""), "BRIEF_TTS_VOICE")),
+        "style": str(env_or(cfg.get("style", ""), "BRIEF_TTS_STYLE")),
+        "format": str(env_or(cfg.get("format", "wav"), "BRIEF_TTS_FORMAT")),
+        "timeout_seconds": timeout,
+        "retries": retries,
+        "chunk_chars": chunk_chars,
+        "target_words": target_words,
+        "min_words": min_words,
+        "max_words": max_words,
+        "words_per_minute": words_per_minute,
+        "script_filename_template": str(cfg.get("script_filename_template") or "audio-script-{date}-{edition}.txt"),
+        "filename_template": str(cfg.get("filename_template") or "global-brief-{date}-{edition}-audio.wav"),
     }
 
 

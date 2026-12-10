@@ -147,10 +147,16 @@ STORY = {kicker?, headline, deck?, dateline?, paras[1..6], source_ids[1..5]}
 
 | 变量 | 类型 | 默认 / 说明 |
 |---|---|---|
-| `BRIEF_LLM_API_KEY` | **Secret** | 必填 |
-| `BRIEF_LLM_BASE_URL` | Variable | `config.yaml` 默认 `https://api.deepseek.com/v1`；**空串会回退到默认值** |
-| `BRIEF_LLM_MODEL` | Variable | 默认 `deepseek/deepseek-v4-flash`；建议钉死版本 |
-| `BRIEF_LLM_RETRIES` | Variable | 默认取 `config.yaml.model.retries = 3` |
+| `BRIEF_LLM_API_KEY` | **Secret** | MiMo API key（文本与语音共用；语音可单独覆盖） |
+| `BRIEF_LLM_BASE_URL` | Variable | 默认 `https://api.xiaomimimo.com/v1`；**空串回退到 `config.yaml`** |
+| `BRIEF_LLM_MODEL` | Variable | 默认 `mimo-v2.6-flash`（当前 mimo-flash id）；旧 `mimo-v2.5` 已下线 |
+| `BRIEF_LLM_RETRIES` / `BRIEF_LLM_TEMPERATURE` | Variable | 3 / 0.1；MiMo 思考模式会忽略 temperature，故默认关闭思考 |
+| `BRIEF_LLM_THINKING` | Variable | 默认 `disabled`；置空则完全不发送该参数（用于非 MiMo endpoint） |
+| `BRIEF_AUDIO_ENABLED` | Variable | `false` 可关闭语音阶段（HTML 仍照常产出） |
+| `BRIEF_TTS_API_KEY` / `MIMO_API_KEY` | **Secret** | 可选专用语音 key；缺省回退到 `BRIEF_LLM_API_KEY` |
+| `BRIEF_TTS_BASE_URL` / `BRIEF_TTS_MODEL` / `BRIEF_TTS_VOICE` | Variable | 默认 `https://api.xiaomimimo.com/v1` / `mimo-v2.5-tts` / `Mia` |
+| `BRIEF_TTS_RETRIES` / `BRIEF_TTS_CHUNK_CHARS` / `BRIEF_TTS_STYLE` | Variable | 每个 TTS 分块的重试、字数与播报风格 |
+| `BRIEF_AUDIO_TARGET_WORDS` / `_MIN_WORDS` / `_MAX_WORDS` | Variable | 五分钟旁白预算：650 / 500 / 760 词 |
 | `TELEGRAM_BOT_TOKEN` | **Secret** | 专用 bot，勿复用 |
 | `TELEGRAM_CHAT_ID` | Variable | 单聊 `chat_id == user_id`；群/频道为负值（`-100…`） |
 | `TELEGRAM_ADMIN_CHAT_ID` | **Secret** | 失败告警收件人 |
@@ -422,3 +428,43 @@ fixture  AM：preflight ok · estimate 2.00 张 · 打印 2 页 · 165,431 bytes
 
 > 不变式 1 依旧成立，含义略变：版式（含那条花边）仍是版本化资产、仍由代码拥有；
 > 只是"资产"从 SVG 文件变成了模板里的 CSS 规则。
+
+---
+
+## 13. 语音版简报（2026-12-10）
+
+需求：GitHub Action 上的编辑模型改用 mimo-flash；除 HTML 外再产出一段约 5 分钟的语音简报，
+用 `mimo-v2.5-tts`，本机无网、无法发 TG，因此以实现为准。
+
+### 13.1 模型与 API 适配
+
+- `config.yaml.model`：endpoint `https://api.xiaomimimo.com/v1`，模型 `mimo-v2.6-flash`。
+  `mimo-v2.5` 已于 2026-10-21 下线并路由到该 id；`mimo-v2.6-flash` 是当前 flash 版。
+- MiMo 的 `response_format` 仅支持 `type=text`（**不接受** json_object），所以 `json_mode`
+  默认关闭：编辑 prompt 仍要求 JSON，`editorial._extract_json` 从纯文本里提取对象。
+- v2.6 默认开启思考模式，会强制 `temperature=1.0`；`model.thinking: disabled` 在
+  `editorial._post_chat` 里作为 `thinking={"type":"disabled"}` 发送，0.1 的低温才真正生效。
+  该参数只在 URL 含 `mimo` 时发送，故 `BRIEF_LLM_MODEL` 改指向其它厂商也不会破坏请求。
+
+### 13.2 语音阶段（`pipeline/audio.py`）
+
+1. **旁白稿**：复用同一个 flash 模型，但只要求纯文本（不返回 JSON），从**已校验的**
+   edition JSON 写 650 词/约 5 分钟的电台稿；调用前代码移除 `sources`（模型永远看不到 URL），
+   返回后代码去 markdown/URL、按句子边界裁到词数上限。模型调用失败则回退到代码从同一份
+   edition JSON 机械生成的旁白，保证不因一次模型抖动丢掉产物。
+2. **合成**：`mimo-v2.5-tts` 的目标文本放 `assistant` 消息，风格指令放 `user` 消息
+   （MiMo 语音合成 v2.5 的硬性约定）；`audio={"format":"wav","voice":"Mia"}`。
+   响应是 base64 WAV，放在 `choices[0].message.audio.data`。
+3. **拼接**：8k 上下文放不下整篇稿，按句子边界切成 ≤700 字符的块逐块合成；用标准库
+   `wave` 把 PCM 帧拼成一个 WAV（runner 不需要 ffmpeg）。产物：
+   `build/audio-script-<date>-<ed>.txt`（审计）、`dist/global-brief-<date>-<ed>-audio.wav`。
+4. **编排**：`run.py` 在 check-document 之后加 `audio` 阶段；离线 replay（`--llm-response`）
+   不跑该阶段；TTS 失败只记 warning，HTML 仍可发布。`run.py` 的 manifest 里记录
+   `artifacts.audio` / `checks.audio`（词数、块数、时长）。
+
+### 13.3 投递
+
+`publish.py` 新增 `--audio`（与 `--html` 互斥）：用 `sendDocument` 发 WAV，MIME `audio/wav`，
+caption 由代码生成（不出现"两页报纸"字样）。幂等账本用独立 key `<date>-<EDITION>-audio`，
+与 HTML 的 `<date>-<EDITION>` 并列写入同一个 `state/sent.json`；工作流上传脚本/WAV 并在
+build job 输出 `audio` / `audio_minutes`，仅在音频存在时执行 Telegram 发送步骤。

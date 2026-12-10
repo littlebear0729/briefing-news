@@ -2,13 +2,14 @@
 
     python -m pipeline.run --edition am [--date YYYY-MM-DD] [--publish] [--dry-run]
 
-Stages, in order: fetch -> editorial (the single LLM call) -> render the responsive
-newspaper HTML -> preflight checks -> manifest. ``--publish`` adds the Telegram
-delivery at the end; the daily workflow deliberately keeps publishing in a separate job
-that only holds the bot token (DESIGN.md §6D).
+Stages, in order: fetch -> editorial (the MiMo flash call) -> render the responsive
+newspaper HTML -> preflight checks -> audio edition (~5 min WAV from a second flash
+call + MiMo-V2.5-TTS) -> manifest. ``--publish`` adds Telegram delivery at the end;
+the daily workflow deliberately keeps publishing in a separate job that only holds
+the bot token (DESIGN.md §6D).
 
-The deliverable is one HTML document. There is no PDF step and no pagination: length is
-a target (``layout.target_sheets``) that the preflight verifies, not a constraint the
+The deliverables are one responsive HTML newspaper and one WAV audio edition. There is
+no PDF step and no pagination: length is a target (``layout.target_sheets``) that the
 layout enforces by clipping.
 
 The manifest (``dist/manifest-<date>-<edition>.json``) is written even when a stage
@@ -27,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from . import audio as audio_stage
 from . import content as content_helpers
 from . import sources
 from .config import (
@@ -36,8 +38,10 @@ from .config import (
     normalize_date,
     normalize_edition,
     paths,
+    resolve_audio_settings,
     telegram_settings,
 )
+from .audio import AudioError
 from .editorial import EditorialError
 from .fetch import FetchError
 from .preflight import PreflightError, assert_deliverable
@@ -187,6 +191,42 @@ def run_edition(
             "check-document",
             lambda: assert_deliverable(html, payload=payload, config=config),
         )
+
+        # The audio edition is additive: a failed TTS call must never hold back the
+        # HTML newspaper. Offline replays (--llm-response / BRIEF_LLM_RESPONSE) stay
+        # network-free, so they skip this stage exactly like the publishing stage.
+        audio_settings = resolve_audio_settings(config)
+        offline = llm_response is not None or bool(os.environ.get("BRIEF_LLM_RESPONSE"))
+        if audio_settings["enabled"] and audio_settings["api_key"] and not offline:
+            try:
+                audio_report = stage(
+                    "audio",
+                    lambda: audio_stage.run(edition_path, date, resolved_edition, config=config),
+                )
+                manifest["artifacts"]["audio_script"] = _describe(Path(audio_report["script_path"]))
+                manifest["artifacts"]["audio"] = _describe(Path(audio_report["path"]))
+                manifest["checks"]["audio"] = audio_report
+            except (AudioError, EditorialError, ConfigError) as exc:
+                message = f"audio edition failed: {type(exc).__name__}: {exc}"
+                manifest["warnings"].append(message)
+                print(
+                    f"::warning::{message}"
+                    if os.environ.get("GITHUB_ACTIONS")
+                    else f"warning: {message}",
+                    file=sys.stderr,
+                )
+        else:
+            if offline:
+                reason = "audio edition skipped: offline replay"
+            elif not audio_settings["enabled"]:
+                reason = "audio edition disabled (audio.enabled / BRIEF_AUDIO_ENABLED)"
+            else:
+                reason = "audio edition skipped: no TTS key (BRIEF_TTS_API_KEY / MIMO_API_KEY)"
+            manifest["warnings"].append(reason)
+            print(
+                f"::warning::{reason}" if os.environ.get("GITHUB_ACTIONS") else f"warning: {reason}",
+                file=sys.stderr,
+            )
 
         if publish_after:
             settings = telegram_settings(config)
