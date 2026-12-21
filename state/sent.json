@@ -2234,8 +2234,38 @@
       },
       "date": "2026-12-20",
       "edition": "PM"
+    },
+    "2026-12-21-AM": {
+      "chats": {
+        "400521524": {
+          "bytes": 38856,
+          "file_id": "BQACAgUAAxkDAAOkayi_haf9N_ThISqExY9siZCCs9oAAvckAAI7PUFVPmfd_rWRWT49BA",
+          "file_name": "The-Global-Brief-2026-12-21-AM.html",
+          "file_unique_id": "AgAD9yQAAjs9QVU",
+          "message_id": 164,
+          "sent_at": "2026-12-21T05:56:21+00:00",
+          "sha256": "2ea9f562567b6c8148ae0b421b591b9b413fc6915fbb8cec51c9bd64427d077c"
+        }
+      },
+      "date": "2026-12-21",
+      "edition": "AM"
+    },
+    "2026-12-21-AM-audio": {
+      "chats": {
+        "400521524": {
+          "bytes": 14891564,
+          "file_id": "BQACAgUAAxkDAAOlayi_i8eW-Vmc0FLaQVWaCjJ0zr4AAvgkAAI7PUFVpBJFAy6mnXM9BA",
+          "file_name": "The-Global-Brief-2026-12-21-AM-audio.wav",
+          "file_unique_id": "AgAD-CQAAjs9QVU",
+          "message_id": 165,
+          "sent_at": "2026-12-21T05:56:27+00:00",
+          "sha256": "842a4095e032269dcb9e8e27edf5357b71ce464db8c21d00bbe7e6cf621653ba"
+        }
+      },
+      "date": "2026-12-21",
+      "edition": "AM"
     }
   },
-  "updated_at": "2026-12-20T17:50:06+00:00",
+  "updated_at": "2026-12-21T05:56:27+00:00",
   "version": 1
 }
